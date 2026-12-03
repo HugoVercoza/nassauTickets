@@ -5,6 +5,22 @@ import { anunciar, prepararAudio, textoChamada } from '../services/audioService'
 import '../styles/guiche.css';
 
 const ativos = ['CHAMADA', 'CHAMADA_NOVAMENTE', 'EM_ATENDIMENTO'];
+const MAX_CHAMADAS = 2;
+
+const ROTULOS_ESTADO = {
+  EMITIDA: 'Emitida',
+  AGUARDANDO: 'Aguardando',
+  CHAMADA: 'Chamada (1ª chamada)',
+  CHAMADA_NOVAMENTE: 'Chamada novamente (última chamada)',
+  EM_ATENDIMENTO: 'Em atendimento',
+  ATENDIDA: 'Atendida',
+  NAO_COMPARECEU: 'Não compareceu',
+};
+
+function formatarHora(data) {
+  if (!data) return '—';
+  return new Date(data).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
 
 export default function Guiche() {
   const [senhas, setSenhas] = useState([]);
@@ -60,9 +76,21 @@ export default function Guiche() {
   const bloqueado = rede.tipo === 'loading' || rede.tipo === 'erro' || falando;
 
   function mudar(acao, mensagem, som = false) {
+    if (!atual) return;
+    if (
+      acao === 'ausente' &&
+      !window.confirm(`Confirmar que a senha ${atual.numero} não compareceu após duas chamadas? Ela não poderá mais ser atendida.`)
+    ) {
+      return;
+    }
     void prepararAudio().catch(() => {});
-    executar(() => service.alterarEstado(atual.id, acao, guiche), mensagem, som);
+    const id = atual.id;
+    executar(() => service.alterarEstado(id, acao, guiche), mensagem, som);
   }
+
+  const tentativas = Number(atual?.tentativasChamada || 0);
+  const podeChamarNovamente = atual?.estado === 'CHAMADA' && tentativas < MAX_CHAMADAS;
+  const podeMarcarAusente = atual?.estado === 'CHAMADA_NOVAMENTE' && tentativas >= MAX_CHAMADAS;
 
   return (
     <div className="guiche-container">
@@ -112,30 +140,39 @@ export default function Guiche() {
           <>
             <div className="senha-destaque">{atual.numero}</div>
             <p>
-              Tipo: {atual.tipo} · Estado: {atual.estado}
+              Tipo: {atual.tipo} · Estado: {ROTULOS_ESTADO[atual.estado] || atual.estado}
             </p>
             <p>
-              {atual.guiche} · Chamadas: {atual.tentativasChamada}
+              {atual.guiche} · Chamadas: {tentativas} de {MAX_CHAMADAS}
             </p>
-            {atual.tentativasChamada >= 2 && <strong>Última chamada</strong>}
+            <p>
+              Última chamada às {formatarHora(atual.dataChamada)}
+              {atual.estado === 'EM_ATENDIMENTO' && <> · Atendimento iniciado às {formatarHora(atual.dataInicioAtendimento)}</>}
+            </p>
+            {atual.estado === 'CHAMADA_NOVAMENTE' && (
+              <strong>Última chamada — se o cliente não comparecer, registre o não comparecimento.</strong>
+            )}
             <div className="botoes-atendimento">
               {['CHAMADA', 'CHAMADA_NOVAMENTE'].includes(atual.estado) && (
-                <button disabled={bloqueado} onClick={() => mudar('iniciar', 'Atendimento iniciado.')}>
+                <button disabled={bloqueado} onClick={() => mudar('iniciar', `Atendimento da senha ${atual.numero} iniciado.`)}>
                   Iniciar atendimento
                 </button>
               )}
-              {atual.estado === 'CHAMADA' && (
+              {podeChamarNovamente && (
                 <button disabled={bloqueado} onClick={() => mudar('repetir', 'Última chamada registrada.', true)}>
                   Chamar Novamente
                 </button>
               )}
-              {atual.estado === 'CHAMADA_NOVAMENTE' && (
-                <button disabled={bloqueado} onClick={() => mudar('ausente', 'Não comparecimento registrado.')}>
+              {podeMarcarAusente && (
+                <button
+                  disabled={bloqueado}
+                  onClick={() => mudar('ausente', `Senha ${atual.numero} registrada como não compareceu.`)}
+                >
                   Marcar não compareceu
                 </button>
               )}
               {atual.estado === 'EM_ATENDIMENTO' && (
-                <button disabled={bloqueado} onClick={() => mudar('finalizar', 'Atendimento finalizado.')}>
+                <button disabled={bloqueado} onClick={() => mudar('finalizar', `Atendimento da senha ${atual.numero} finalizado.`)}>
                   Finalizar atendimento
                 </button>
               )}

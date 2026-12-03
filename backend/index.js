@@ -15,8 +15,9 @@ let adminRoutes = null;
 try { adminRoutes = require("./routes/adminRoutes"); } catch { adminRoutes = null; }
 
 let dentroDoExpedienteServidor = () => true;
+let expedienteEncerradoServidor = () => false;
 try {
-  ({ dentroDoExpedienteServidor } = require("./utils/expediente"));
+  ({ dentroDoExpedienteServidor, expedienteEncerradoServidor } = require("./utils/expediente"));
 } catch {
   // Ativado automaticamente quando utils/expediente.js estiver presente
 }
@@ -26,7 +27,8 @@ app.use(cors());
 app.use(express.json());
 
 // Persistência em arquivo JSON para contingência e demonstração
-const arquivoDados = path.join(__dirname, "dados-runtime.json");
+// DADOS_RUNTIME_PATH permite usar outro arquivo (ex.: nos testes automatizados)
+const arquivoDados = process.env.DADOS_RUNTIME_PATH || path.join(__dirname, "dados-runtime.json");
 let gravados = { senhas: [], eventos: [], proximoEvento: 0 };
 
 try {
@@ -68,6 +70,110 @@ function hojeCodigo() {
       .map((p) => [p.type, p.value])
   );
   return partes.year.slice(-2) + partes.month + partes.day;
+}
+
+// ---------------------------------------------------------------------------
+// Ciclo de vida das senhas (RN04, RN06, RN10)
+// EMITIDA → AGUARDANDO → CHAMADA → CHAMADA_NOVAMENTE → EM_ATENDIMENTO → ATENDIDA
+// NAO_COMPARECEU: somente após duas chamadas sem comparecimento, ou descarte da fila
+// ao fim do expediente. ATENDIDA e NAO_COMPARECEU são estados finais.
+// ---------------------------------------------------------------------------
+const MAX_CHAMADAS = 2;
+
+const TRANSICOES = {
+  EMITIDA: ["AGUARDANDO"],
+  AGUARDANDO: ["CHAMADA", "NAO_COMPARECEU"],
+  CHAMADA: ["CHAMADA_NOVAMENTE", "EM_ATENDIMENTO"],
+  CHAMADA_NOVAMENTE: ["EM_ATENDIMENTO", "NAO_COMPARECEU"],
+  EM_ATENDIMENTO: ["ATENDIDA"],
+  ATENDIDA: [],
+  NAO_COMPARECEU: [],
+};
+
+const MENSAGENS_TRANSICAO = {
+  CHAMADA_NOVAMENTE: "A senha só pode ser chamada novamente uma vez, logo após a primeira chamada.",
+  NAO_COMPARECEU: "O não comparecimento só pode ser registrado após a segunda chamada.",
+  EM_ATENDIMENTO: "O atendimento só pode ser iniciado para uma senha chamada.",
+  ATENDIDA: "Só é possível finalizar uma senha que está em atendimento.",
+};
+
+function registrarEstado(senha, estado, horario = new Date().toISOString(), extra = {}) {
+  senha.estado = estado;
+  if (!Array.isArray(senha.historicoEstados)) senha.historicoEstados = [];
+  senha.historicoEstados.push({ estado, horario, ...extra });
+}
+
+// Aplica uma transição validando a máquina de estados.
+// Retorna null em caso de sucesso ou { status, mensagem } em caso de erro.
+function transicionar(senha, destino, extra = {}) {
+  if (["ATENDIDA", "NAO_COMPARECEU"].includes(senha.estado)) {
+    return {
+      status: 409,
+      mensagem:
+        senha.estado === "NAO_COMPARECEU"
+          ? "Esta senha foi registrada como não comparecida e não pode mais ser atendida."
+          : "Esta senha já foi atendida.",
+    };
+  }
+
+  if (!(TRANSICOES[senha.estado] || []).includes(destino)) {
+    return {
+      status: 409,
+      mensagem: MENSAGENS_TRANSICAO[destino] || "Transição de estado não permitida. Atualize o terminal.",
+    };
+  }
+
+  if (destino === "CHAMADA_NOVAMENTE" && Number(senha.tentativasChamada || 0) >= MAX_CHAMADAS) {
+    return { status: 409, mensagem: MENSAGENS_TRANSICAO.CHAMADA_NOVAMENTE };
+  }
+
+  if (
+    destino === "NAO_COMPARECEU" &&
+    senha.estado === "CHAMADA_NOVAMENTE" &&
+    Number(senha.tentativasChamada || 0) < MAX_CHAMADAS
+  ) {
+    return { status: 409, mensagem: MENSAGENS_TRANSICAO.NAO_COMPARECEU };
+  }
+
+  const agora = new Date().toISOString();
+
+  if (destino === "CHAMADA_NOVAMENTE") {
+    senha.tentativasChamada = Number(senha.tentativasChamada || 1) + 1;
+    senha.dataChamada = agora;
+  }
+  if (destino === "EM_ATENDIMENTO") {
+    senha.dataInicioAtendimento = agora;
+  }
+  if (destino === "ATENDIDA") {
+    senha.dataFinalizacao = agora;
+  }
+  if (destino === "NAO_COMPARECEU") {
+    senha.dataFinalizacao = agora;
+    senha.motivoNaoComparecimento = extra.motivo || "DUAS_CHAMADAS_SEM_COMPARECIMENTO";
+  }
+
+  registrarEstado(senha, destino, agora, extra.motivo ? { motivo: extra.motivo } : {});
+  return null;
+}
+
+// RN06: senhas que ficaram na fila de um dia anterior, ou após o encerramento
+// do expediente, são descartadas e nunca mais podem ser chamadas.
+function descartarSenhasVencidas() {
+  const hoje = hojeCodigo();
+  const encerrado = expedienteEncerradoServidor();
+  let descartadas = 0;
+
+  for (const senha of senhas) {
+    if (!["EMITIDA", "AGUARDANDO"].includes(senha.estado)) continue;
+    const deOutroDia = !String(senha.id).startsWith(`${hoje}-`);
+    if (deOutroDia || encerrado) {
+      transicionar(senha, "NAO_COMPARECEU", { motivo: "DESCARTADA_FIM_EXPEDIENTE" });
+      descartadas++;
+    }
+  }
+
+  if (descartadas > 0) persistir();
+  return descartadas;
 }
 
 const PESO_PRIORIDADE = { SP: 1, SE: 2, SG: 3 };
@@ -244,17 +350,24 @@ app.post("/api/senhas", (req, res) => {
 
   const numero = `${tipo}${String(sequencia).padStart(3, "0")}`;
   const id = `${dia}-${numero}`;
+  const dataCriacao = new Date().toISOString();
   const senha = {
     id,
     numero,
     tipo,
-    estado: "AGUARDANDO",
+    estado: "EMITIDA",
     guiche: null,
-    dataCriacao: new Date().toISOString(),
+    dataCriacao,
     dataChamada: null,
+    dataInicioAtendimento: null,
     dataFinalizacao: null,
     tentativasChamada: 0,
+    historicoEstados: [],
   };
+
+  // RN10: a senha nasce EMITIDA e entra na fila (AGUARDANDO) logo após ser registrada
+  registrarEstado(senha, "EMITIDA", dataCriacao);
+  transicionar(senha, "AGUARDANDO");
 
   senhas.push(senha);
   persistir();
@@ -276,6 +389,9 @@ app.post(["/api/guiche/proxima", "/api/atendimento/proxima"], (req, res) => {
     });
   }
 
+  // Senhas vencidas (outro dia / após o expediente) não podem ser chamadas
+  descartarSenhasVencidas();
+
   const proxima = selecionarProximaSenha();
   if (!proxima) {
     const status = req.path === "/api/atendimento/proxima" ? 409 : 404;
@@ -285,39 +401,44 @@ app.post(["/api/guiche/proxima", "/api/atendimento/proxima"], (req, res) => {
     });
   }
 
+  const dataChamada = new Date().toISOString();
   Object.assign(proxima, {
-    estado: "CHAMADA",
     guiche,
-    dataChamada: new Date().toISOString(),
+    dataChamada,
     tentativasChamada: 1,
   });
+  registrarEstado(proxima, "CHAMADA", dataChamada, { guiche });
 
   transmitir("CHAMADA", { ...proxima });
   return res.json({ ...proxima, senha: proxima });
 });
 
+function responderErro(res, erro) {
+  return res.status(erro.status).json({ erro: erro.mensagem, mensagem: erro.mensagem });
+}
+
+// Segunda (e última) chamada da senha
 app.post("/api/guiche/:id/novamente", (req, res) => {
   const senha = senhas.find((s) => s.id === req.params.id);
   if (!senha) return res.status(404).json({ erro: "Senha não encontrada", mensagem: "Senha não encontrada." });
-  if (!["CHAMADA", "CHAMADA_NOVAMENTE"].includes(senha.estado)) {
-    return res.status(409).json({ erro: "Senha não está em chamada", mensagem: "Senha não está em chamada." });
-  }
-  Object.assign(senha, {
-    estado: "CHAMADA_NOVAMENTE",
-    dataChamada: new Date().toISOString(),
-    tentativasChamada: senha.tentativasChamada + 1,
-  });
+
+  const erro = transicionar(senha, "CHAMADA_NOVAMENTE");
+  if (erro) return responderErro(res, erro);
+
   transmitir("CHAMADA_NOVAMENTE", { ...senha });
   return res.json({ ...senha, senha });
 });
 
 // Atualizar estado via /api/senhas/:id (usado pelo atendimentoService.js da main)
-app.patch("/api/senhas/:id", (req, res) => {
+app.patch("/api/senhas/:id", (req, res, next) => {
+  // Deixa a rota administrativa PATCH /api/senhas/encerrar-expediente seguir para o adminRoutes
+  if (req.params.id === "encerrar-expediente") return next();
+
   const senha = senhas.find((s) => s.id === req.params.id);
   if (!senha) return res.status(404).json({ erro: "Senha não encontrada.", mensagem: "Senha não encontrada." });
 
   const { acao, guiche } = req.body || {};
-  if (guiche && senha.guiche && senha.guiche !== guiche) {
+  if (senha.guiche && senha.guiche !== guiche) {
     return res.status(409).json({
       erro: "Esta senha pertence a outro guichê.",
       mensagem: "Esta senha pertence a outro guichê.",
@@ -332,32 +453,16 @@ app.patch("/api/senhas/:id", (req, res) => {
   };
   const destino = mapaAcao[acao];
   if (!destino) return res.status(400).json({ erro: "Ação inválida.", mensagem: "Ação inválida." });
+
+  // Repetição da mesma requisição (ex.: retry após falha de rede) não altera nada
   if (senha.estado === destino) return res.json({ ...senha, senha });
 
-  const permitido =
-    acao === "repetir"
-      ? ["CHAMADA", "CHAMADA_NOVAMENTE"].includes(senha.estado)
-      : acao === "iniciar"
-      ? ["CHAMADA", "CHAMADA_NOVAMENTE"].includes(senha.estado)
-      : acao === "finalizar"
-      ? senha.estado === "EM_ATENDIMENTO"
-      : ["CHAMADA", "CHAMADA_NOVAMENTE"].includes(senha.estado);
+  const erro = transicionar(senha, destino);
+  if (erro) return responderErro(res, erro);
 
-  if (!permitido) {
-    return res.status(409).json({
-      erro: "Transição de estado não permitida.",
-      mensagem: "Transição de estado não permitida. Atualize o terminal.",
-    });
-  }
-
-  senha.estado = destino;
-  if (acao === "repetir") {
-    senha.tentativasChamada = (senha.tentativasChamada || 1) + 1;
-    senha.dataChamada = new Date().toISOString();
+  if (destino === "CHAMADA_NOVAMENTE") {
     transmitir("CHAMADA_NOVAMENTE", { ...senha });
   } else {
-    if (acao === "iniciar") senha.dataInicioAtendimento = new Date().toISOString();
-    if (["finalizar", "ausente"].includes(acao)) senha.dataFinalizacao = new Date().toISOString();
     persistir();
   }
 
@@ -368,19 +473,16 @@ app.patch("/api/senhas/:id", (req, res) => {
 app.patch("/api/guiche/:id/estado", (req, res) => {
   const senha = senhas.find((s) => s.id === req.params.id);
   if (!senha) return res.status(404).json({ erro: "Senha não encontrada", mensagem: "Senha não encontrada." });
+
   const estado = req.body?.estado;
-  if (estado === "EM_ATENDIMENTO" && !["CHAMADA", "CHAMADA_NOVAMENTE"].includes(senha.estado)) {
-    return res.status(409).json({ erro: "Transição inválida", mensagem: "Transição inválida." });
-  }
-  if (["ATENDIDA", "NAO_COMPARECEU"].includes(estado) && !["EM_ATENDIMENTO", "CHAMADA_NOVAMENTE"].includes(senha.estado)) {
-    return res.status(409).json({ erro: "Transição inválida", mensagem: "Transição inválida." });
-  }
   if (!["EM_ATENDIMENTO", "ATENDIDA", "NAO_COMPARECEU"].includes(estado)) {
     return res.status(400).json({ erro: "Estado inválido", mensagem: "Estado inválido." });
   }
-  senha.estado = estado;
-  if (estado === "EM_ATENDIMENTO") senha.dataInicioAtendimento = new Date().toISOString();
-  if (["ATENDIDA", "NAO_COMPARECEU"].includes(estado)) senha.dataFinalizacao = new Date().toISOString();
+  if (senha.estado === estado) return res.json({ ...senha, senha });
+
+  const erro = transicionar(senha, estado);
+  if (erro) return responderErro(res, erro);
+
   persistir();
   return res.json({ ...senha, senha });
 });
