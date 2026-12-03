@@ -13,12 +13,14 @@ export default function GraficoRosca({
   emAtendimento,
   atendidas,
   naoCompareceu,
+  descartadas = 0,
 }) {
   const dadosGrafico = [
     { nome: "Aguardando", valor: aguardando, cor: "#f39c12" },
     { nome: "Em Atendimento", valor: emAtendimento, cor: "#3498db" },
-    { nome: "Finalizados", valor: atendidas, cor: "#27ae60" },
-    { nome: "Desistências", valor: naoCompareceu, cor: "#c0392b" },
+    { nome: "Atendidas", valor: atendidas, cor: "#27ae60" },
+    { nome: "Abandonadas", valor: naoCompareceu, cor: "#c0392b" },
+    { nome: "Descartadas", valor: descartadas, cor: "#7f8c8d" },
   ];
 
   return (

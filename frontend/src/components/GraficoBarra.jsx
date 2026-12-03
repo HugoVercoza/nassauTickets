@@ -1,36 +1,22 @@
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
+import { media, tempoEspera, tempoAtendimento } from '../utils/relatorios';
 import '../styles/Graficos.css';
 
-export default function GraficoBarra({ senhas, filtroTipo }) {
-  const calcularMedia = (lista, tipo, campoInicio, campoFim) => {
-    const filtradas = lista.filter(s => s.tipo === tipo && s[campoInicio] && s[campoFim]);
-    if (filtradas.length === 0) return 0;
-    
-    let totalMs = 0;
-    filtradas.forEach(s => {
-      totalMs += (new Date(s[campoFim]) - new Date(s[campoInicio]));
-    });
-    return Math.round((totalMs / filtradas.length) / 60000);
+const NOMES = { SP: 'Prioritária', SE: 'Exames', SG: 'Geral' };
+
+// Espera = emissão -> 1ª chamada | Atendimento = início -> finalização (só atendidas)
+function linhaDoTipo(senhas, tipo) {
+  const doTipo = senhas.filter((s) => s.tipo === tipo);
+  return {
+    nome: NOMES[tipo] || tipo,
+    Espera: media(doTipo.map(tempoEspera)) ?? 0,
+    Atendimento: media(doTipo.map(tempoAtendimento)) ?? 0,
   };
+}
 
-  let dadosGrafico = [];
-
-  if (filtroTipo === "TODOS") {
-    dadosGrafico = [
-      { nome: 'Preferencial', Espera: calcularMedia(senhas, 'SP', 'dataCriacao', 'dataChamada'), Atendimento: calcularMedia(senhas, 'SP', 'dataChamada', 'dataFinalizacao') },
-      { nome: 'Exames', Espera: calcularMedia(senhas, 'SE', 'dataCriacao', 'dataChamada'), Atendimento: calcularMedia(senhas, 'SE', 'dataChamada', 'dataFinalizacao') },
-      { nome: 'Geral', Espera: calcularMedia(senhas, 'SG', 'dataCriacao', 'dataChamada'), Atendimento: calcularMedia(senhas, 'SG', 'dataChamada', 'dataFinalizacao') }
-    ];
-  } else {
-    const nomesMap = { SP: 'Preferencial', SE: 'Exames', SG: 'Geral' };
-    dadosGrafico = [
-      {
-        nome: nomesMap[filtroTipo] || filtroTipo,
-        Espera: calcularMedia(senhas, filtroTipo, 'dataCriacao', 'dataChamada'),
-        Atendimento: calcularMedia(senhas, filtroTipo, 'dataChamada', 'dataFinalizacao')
-      }
-    ];
-  }
+export default function GraficoBarra({ senhas, filtroTipo }) {
+  const tipos = filtroTipo === 'TODOS' ? ['SP', 'SE', 'SG'] : [filtroTipo];
+  const dadosGrafico = tipos.map((tipo) => linhaDoTipo(senhas, tipo));
 
   return (
     <div className="grafico-box">
@@ -41,9 +27,9 @@ export default function GraficoBarra({ senhas, filtroTipo }) {
             <CartesianGrid strokeDasharray="3 3" vertical={false} />
             <XAxis dataKey="nome" />
             <YAxis />
-            <Tooltip cursor={{ fill: 'transparent' }} />
+            <Tooltip cursor={{ fill: 'transparent' }} formatter={(valor) => `${valor} min`} />
             <Legend wrapperStyle={{ paddingTop: '10px' }} />
-            
+
             <Bar dataKey="Espera" fill="#8e44ad" radius={[4, 4, 0, 0]} maxBarSize={40} />
             <Bar dataKey="Atendimento" fill="#16a085" radius={[4, 4, 0, 0]} maxBarSize={40} />
           </BarChart>

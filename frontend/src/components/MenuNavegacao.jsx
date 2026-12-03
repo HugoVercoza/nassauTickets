@@ -6,6 +6,8 @@ import Botao from './botao';
 
 export default function MenuNavegacao({sessao,encerrarSessao}) {
   const [menuAberto, setMenuAberto] = useState(false);
+  // Histórico/relatórios e cadastros são exclusivos do perfil GESTOR
+  const ehGestor = (sessao?.tipo || sessao?.usuario?.tipo) === 'GESTOR';
 
   const toggleMenu = () => {
     setMenuAberto(!menuAberto);
@@ -48,12 +50,16 @@ export default function MenuNavegacao({sessao,encerrarSessao}) {
             <li>
             <Link to="/guiche" onClick={toggleMenu}>👩‍💻 Guichê de Atendimento</Link>
           </li>
-          <li>
-            <Link to="/historico" onClick={toggleMenu}>📊 Histórico / Dashboard</Link>
-          </li>
-          <li>
-            <Link to="/adm" onClick={toggleMenu}>👩‍💼 Gestor</Link>
-          </li>
+          {ehGestor && (
+            <>
+              <li>
+                <Link to="/historico" onClick={toggleMenu}>📊 Histórico / Relatórios</Link>
+              </li>
+              <li>
+                <Link to="/adm" onClick={toggleMenu}>👩‍💼 Gestor</Link>
+              </li>
+            </>
+          )}
           <li><Botao onClick={encerrarSessao}texto="sair"></Botao>
           </li></>)}
         </ul>

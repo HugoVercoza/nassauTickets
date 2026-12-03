@@ -1,90 +1,48 @@
-import { useState, useEffect } from "react";
+// Dashboard com os mesmos dados (e as mesmas regras de cálculo) do Histórico.
+// Recebe as senhas já carregadas do backend pela página de Histórico.
+import { useEffect, useState } from "react";
 import GraficoRosca from "./GraficoRosca.jsx";
 import GraficoBarra from "./GraficoBarra.jsx";
+import { resumir, formatarMinutos, formatarReferencia } from "../utils/relatorios";
 import "../styles/ModalDashboard.css";
 
-export default function ModalDashboard({ onClose }) {
-  const [todasSenhas, setTodasSenhas] = useState([]);
+export default function ModalDashboard({ onClose, senhas = [], periodo }) {
   const [filtroTipo, setFiltroTipo] = useState("TODOS");
 
+  // Fecha com a tecla Esc (acessibilidade)
   useEffect(() => {
-    const dados = localStorage.getItem("senhas");
-
-    if (dados) {
-      setTodasSenhas(JSON.parse(dados));
-    }
-  }, []);
+    const aoTeclar = (e) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", aoTeclar);
+    return () => window.removeEventListener("keydown", aoTeclar);
+  }, [onClose]);
 
   const senhasFiltradas =
-    filtroTipo === "TODOS"
-      ? todasSenhas
-      : todasSenhas.filter((senha) => senha.tipo === filtroTipo);
+    filtroTipo === "TODOS" ? senhas : senhas.filter((senha) => senha.tipo === filtroTipo);
 
-  const total = senhasFiltradas.length;
-
-  const aguardando = senhasFiltradas.filter(
-    (s) => s.estado === "AGUARDANDO",
-  ).length;
-
-  const emAtendimento = senhasFiltradas.filter(
-    (s) =>
-      s.estado === "CHAMADA" ||
-      s.estado === "CHAMADA_NOVAMENTE" ||
-      s.estado === "EM_ATENDIMENTO",
-  ).length;
-
-  const naoCompareceu = senhasFiltradas.filter(
-    (s) => s.estado === "NAO_COMPARECEU",
-  ).length;
-
-  const atendidas = senhasFiltradas.filter(
-    (s) => s.estado === "ATENDIDA",
-  ).length;
-
-  //calculo de tempo medio
-  const senhasChamadas = senhasFiltradas.filter(
-    (s) => s.dataCriacao && s.dataChamada,
-  );
-  const senhasFinalizadas = senhasFiltradas.filter(
-    (s) => s.dataChamada && s.dataFinalizacao && s.estado === "ATENDIDA",
-  );
-
-  let tempoEsperaMs = 0;
-  senhasChamadas.forEach((s) => {
-    tempoEsperaMs += new Date(s.dataChamada) - new Date(s.dataCriacao);
-  });
-  const mediaEsperaMin =
-    senhasChamadas.length > 0
-      ? Math.round(tempoEsperaMs / senhasChamadas.length / 60000)
-      : 0;
-
-  let tempoAtendimentoMs = 0;
-  senhasFinalizadas.forEach((s) => {
-    tempoAtendimentoMs += new Date(s.dataFinalizacao) - new Date(s.dataChamada);
-  });
-  const mediaAtendimentoMin =
-    senhasFinalizadas.length > 0
-      ? Math.round(tempoAtendimentoMs / senhasFinalizadas.length / 60000)
-      : 0;
+  const r = resumir(senhasFiltradas);
 
   return (
-    <div className="modal-overlay">
+    <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="titulo-dashboard">
       <div className="modal-content">
-        <button className="btn-fechar" onClick={onClose}>
+        <button className="btn-fechar" onClick={onClose} aria-label="Fechar dashboard">
           X Fechar
         </button>
 
         <div className="dashboard-header">
-          <h2>📊Dashboard</h2>
+          <div>
+            <h2 id="titulo-dashboard">📊 Dashboard</h2>
+            {periodo && (
+              <p className="dashboard-periodo">
+                Período: {formatarReferencia(periodo.inicio)}
+                {periodo.fim && periodo.fim !== periodo.inicio ? ` a ${formatarReferencia(periodo.fim)}` : ""}
+              </p>
+            )}
+          </div>
           <div className="filtro-container">
             <label htmlFor="filtro">Filtrar por:</label>
-            <select
-              id="filtro"
-              value={filtroTipo}
-              onChange={(e) => setFiltroTipo(e.target.value)}
-            >
+            <select id="filtro" value={filtroTipo} onChange={(e) => setFiltroTipo(e.target.value)}>
               <option value="TODOS">Todos os Tipos</option>
-              <option value="SP">Preferencial (SP)</option>
+              <option value="SP">Prioritária (SP)</option>
               <option value="SE">Exames (SE)</option>
               <option value="SG">Geral (SG)</option>
             </select>
@@ -94,46 +52,48 @@ export default function ModalDashboard({ onClose }) {
         <div className="cards-container">
           <div className="card card-total">
             <h3>Total</h3>
-            <p>{total}</p>
+            <p>{r.emitidas}</p>
           </div>
           <div className="card card-aguardando">
-            <h3>Aguardando</h3>
-            <p>{aguardando}</p>
+            <h3>Na fila</h3>
+            <p>{r.naFila}</p>
           </div>
           <div className="card card-atendimento">
             <h3>Em Atendimento</h3>
-            <p>{emAtendimento}</p>
+            <p>{r.emAndamento}</p>
           </div>
           <div className="card card-finalizado">
-            <h3>Finalizados</h3>
-            <p>{atendidas}</p>
+            <h3>Atendidas</h3>
+            <p>{r.atendidas}</p>
           </div>
           <div className="card card-desistencia">
-            <h3>Desistências</h3>
-            <p>{naoCompareceu}</p>
+            <h3>Abandonadas</h3>
+            <p>{r.abandonadas}</p>
+          </div>
+          <div className="card card-desistencia">
+            <h3>Descartadas</h3>
+            <p>{r.descartadas}</p>
           </div>
           <div className="card card-tempo-espera">
             <h3>Espera Média</h3>
-            <p>{mediaEsperaMin} min</p>
+            <p>{formatarMinutos(r.esperaMediaMin)}</p>
           </div>
           <div className="card card-tempo-atendimento">
             <h3>Atend. Médio</h3>
-            <p>{mediaAtendimentoMin} min</p>
+            <p>{formatarMinutos(r.atendimentoMedioMin)}</p>
           </div>
 
           <hr className="dashboard-divider" />
 
           <div className="graficos-wrapper">
             <GraficoRosca
-              aguardando={aguardando}
-              emAtendimento={emAtendimento}
-              atendidas={atendidas}
-              naoCompareceu={naoCompareceu}
+              aguardando={r.naFila}
+              emAtendimento={r.emAndamento}
+              atendidas={r.atendidas}
+              naoCompareceu={r.abandonadas}
+              descartadas={r.descartadas}
             />
-            <GraficoBarra
-              senhas={senhasFiltradas}
-              filtroTipo={filtroTipo}
-            />
+            <GraficoBarra senhas={senhasFiltradas} filtroTipo={filtroTipo} />
           </div>
         </div>
       </div>

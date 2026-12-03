@@ -52,7 +52,7 @@ function App() {
         <Route
           path="/historico"
           element={
-            <ProtectedRoute sessao={sessao}>
+            <ProtectedRoute sessao={sessao} apenasGestor={true}>
               <Historico />
             </ProtectedRoute>
           }
