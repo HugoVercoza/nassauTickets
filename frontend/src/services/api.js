@@ -1,4 +1,5 @@
 import dadosIniciais from "../data/dados.json";
+import { cabecalhoAutorizacao } from "./httpClient";
 
 export const API_BASE_URL = (import.meta.env.VITE_API_URL || `${window.location.protocol}//${window.location.hostname}:3000`).replace(/\/$/, "");
 const STORAGE_KEY = "senhas";
@@ -29,7 +30,7 @@ async function requisitar(caminho, opcoes = {}) {
     const resposta = await fetch(`${API_BASE_URL}${caminho}`, {
       ...opcoes,
       signal: controlador.signal,
-      headers: { "Content-Type": "application/json", ...opcoes.headers },
+      headers: { "Content-Type": "application/json", ...cabecalhoAutorizacao(), ...opcoes.headers },
     });
     if (!resposta.ok) throw new Error(`API respondeu com HTTP ${resposta.status}`);
     return await resposta.json();

@@ -65,8 +65,7 @@ Todo o desenvolvimento é realizado na branch `dev` (ou em branches auxiliares q
 Backend: executar `npm ci` e `npm start` na pasta `backend`.
 Frontend: executar `npm ci` e `npm run dev` na pasta `frontend`.
 
-A API de atendimento utiliza persistência local em JSON.
-A integração dessas rotas com MySQL permanece pendente.
+A API de atendimento grava as senhas no MySQL (tabela `senhas` + trilha `auditoria_eventos`) e mantém o arquivo JSON como contingência. Se o MySQL estiver fora do ar, o sistema continua funcionando pelo JSON e reenvia as senhas ao banco automaticamente quando ele volta.
 
 Acesso de demonstração:
 - Email: atendente@nassau.test
@@ -87,6 +86,10 @@ Acesso de demonstração:
 | `GET` / `POST` | `/api/usuarios` | Lista e cadastra usuários (`ATENDENTE` ou `GESTOR`) | `200 OK` / `201 Created` |
 | `GET` / `POST` | `/api/guiches` | Lista e cadastra guichês de atendimento | `200 OK` / `201 Created` |
 | `PATCH` | `/api/guiches/:id/estado` | Abre ou fecha um guichê (`ABERTO` / `FECHADO`) | `200 OK` |
+| `GET` | `/api/relatorios?periodo=diario&data=AAAA-MM-DD` | Relatório diário (somente `GESTOR`) | `200 OK` · `401` sem login · `403` sem perfil |
+| `GET` | `/api/relatorios?periodo=mensal&mes=AAAA-MM` | Relatório mensal com evolução por dia (somente `GESTOR`) | `200 OK` · `401` · `403` |
+| `GET` | `/api/relatorios/senhas?inicio=&fim=&tipo=&estado=&resultado=&busca=` | Relatório detalhado + auditoria (eventos de cada senha) | `200 OK` · `401` · `403` |
+| `GET` | `/api/relatorios/status` | Situação da conexão com o MySQL | `200 OK` |
 
 ## Evolução da AV1 para a AV2
 
@@ -96,6 +99,43 @@ Acesso de demonstração:
 | **Autenticação e Perfis** | Telas livres sem controle de sessão ou perfil | Tela de login, proteção de rotas por perfil (`ATENDENTE` vs `GESTOR`) | `protectedRoute.jsx`, `MenuNavegacao.jsx` |
 | **Regras de Expediente** | Emissão permitida a qualquer hora | Bloqueio de emissão fora do horário comercial (07h–17h) e encerramento de fila | `utils/expediente.js`, `adminController.js` |
 | **Painel e Chamadas** | Atualização apenas na mesma aba via `localStorage` | Sincronização em tempo real via Server-Sent Events (SSE) e síntese de voz | `GET /api/chamadas/stream`, `audioService.js` |
+
+## Relatórios, Histórico e Auditoria
+
+Tela: **Histórico / Relatórios** (menu lateral, somente perfil `GESTOR`). Abas:
+
+- **Histórico:** senhas do período com estado, guichê e atendente.
+- **Auditoria:** horários de emissão, 1ª chamada, 2ª chamada, início e finalização, tempo de espera e de atendimento, guichê, atendente e resultado. O botão "Ver" mostra cada mudança de estado com horário, usuário e guichê. Pode ser exportada em CSV.
+- **Relatórios:** diário e mensal, com quantitativos por prioridade (emitidas, atendidas, abandonadas, descartadas, em andamento, na fila), tempo médio de espera, tempo médio de atendimento, duração prevista (TM), emissões por hora, desempenho por atendente e por guichê. Pode ser exportado em CSV ou impresso.
+
+Regras usadas nos cálculos (`backend/utils/relatorios.js`, espelhado em `frontend/src/utils/relatorios.js`):
+
+| Indicador | Cálculo |
+| :--- | :--- |
+| Data da senha | Dia da emissão no fuso `America/Recife` |
+| Tempo de espera | Emissão → 1ª chamada |
+| Tempo de atendimento | Início do atendimento → finalização (somente senhas atendidas) |
+| Abandonada | `NAO_COMPARECEU` após duas chamadas sem comparecimento |
+| Descartada | `NAO_COMPARECEU` por ter ficado na fila no fim do expediente |
+| Duração prevista (TM) | Sorteada ao iniciar o atendimento: SP 15 ± 5 min, SG 5 ± 3 min, SE 1 min (95%) ou 5 min (5%) |
+
+Registro no banco:
+
+| Ação do atendente | Campo em `senhas` |
+| :--- | :--- |
+| Chamar senha | `data_primeira_chamada` |
+| Chamar novamente | `data_segunda_chamada` (a 1ª chamada não é mais sobrescrita) |
+| Iniciar atendimento | `data_inicio_atendimento` e `duracao_prevista_min` |
+| Finalizar / não compareceu / descarte | `data_finalizacao` e `motivo_encerramento` |
+| Guichê e atendente responsáveis | `id_gui` e `id_usu` |
+
+Cada mudança de estado também é gravada em `auditoria_eventos` (estado anterior, estado novo, motivo, usuário, guichê e horário com milissegundos).
+
+Banco de dados: para um banco novo, execute `docs/mer/banco-nassauTickets.sql`. Para um banco criado com a versão anterior, o backend cria as colunas e a tabela de auditoria sozinho ao iniciar; se preferir fazer manualmente, use `docs/mer/migracao-relatorios-auditoria.sql`.
+
+Autenticação: o login devolve um token assinado (defina `AUTH_SECRET` no `.env` do backend). O frontend envia o token em todas as requisições, e o backend o usa para registrar o atendente de cada chamada e para restringir os relatórios ao perfil `GESTOR`.
+
+Testes: `npm test` na pasta `backend` (inclui `relatorios.test.js`).
 
 ## Limitações e Contingência
 

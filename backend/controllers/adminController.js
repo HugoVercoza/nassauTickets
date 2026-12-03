@@ -111,31 +111,54 @@ async function encerrarExpediente(req, res) {
   try {
     let descartadasMemoria = 0;
     let emAtendimentoMemoria = 0;
+    const runtime = req.runtimeSenhas;
 
-    // 1. Atualiza o runtime em memória (dados-runtime.json)
-    if (req.runtimeSenhas && Array.isArray(req.runtimeSenhas.senhas)) {
-      req.runtimeSenhas.senhas.forEach((s) => {
+    // 1. Atualiza o runtime em memória (dados-runtime.json).
+    //    Usa a mesma máquina de estados do atendimento para que o descarte
+    //    fique registrado na auditoria (motivo DESCARTADA_FIM_EXPEDIENTE,
+    //    horário e gestor responsável) e seja enviado ao MySQL.
+    if (runtime && Array.isArray(runtime.senhas)) {
+      runtime.senhas.forEach((s) => {
         if (["EMITIDA", "AGUARDANDO"].includes(s.estado)) {
-          s.estado = "NAO_COMPARECEU";
-          s.dataFinalizacao = new Date().toISOString();
+          if (typeof runtime.transicionar === "function") {
+            if (s.estado === "EMITIDA") runtime.transicionar(s, "AGUARDANDO", { ator: req.usuario });
+            runtime.transicionar(s, "NAO_COMPARECEU", {
+              motivo: "DESCARTADA_FIM_EXPEDIENTE",
+              ator: req.usuario,
+            });
+          } else {
+            s.estado = "NAO_COMPARECEU";
+            s.motivoNaoComparecimento = "DESCARTADA_FIM_EXPEDIENTE";
+            s.dataFinalizacao = new Date().toISOString();
+          }
           descartadasMemoria++;
         } else if (s.estado === "EM_ATENDIMENTO") {
           emAtendimentoMemoria++;
         }
       });
-      if (typeof req.runtimeSenhas.persistir === "function") {
-        req.runtimeSenhas.persistir();
+      if (typeof runtime.persistir === "function") {
+        runtime.persistir();
       }
     }
 
-    // 2. Sincroniza com o MySQL se estiver ativo (com fallback se estiver offline)
+    // 2. Sincroniza com o MySQL se estiver ativo (com fallback se estiver offline).
+    //    Atendimentos já iniciados (EM_ATENDIMENTO) não são alterados (RN06).
     let descartadasBanco = 0;
     let emAtendimentoBanco = null;
 
     try {
-      const [updateResult] = await db.query(
-        "UPDATE senhas SET estado = 'NÃO_COMPARECEU', data_finalizacao = NOW() WHERE estado IN ('EMITIDA', 'AGUARDANDO')"
-      );
+      let updateResult;
+      try {
+        [updateResult] = await db.query(
+          "UPDATE senhas SET estado = 'NÃO_COMPARECEU', motivo_encerramento = 'DESCARTADA_FIM_EXPEDIENTE', data_finalizacao = UTC_TIMESTAMP() WHERE estado IN ('EMITIDA', 'AGUARDANDO')"
+        );
+      } catch (erro) {
+        // Banco ainda sem a coluna motivo_encerramento (migração não aplicada)
+        if (erro.code !== "ER_BAD_FIELD_ERROR") throw erro;
+        [updateResult] = await db.query(
+          "UPDATE senhas SET estado = 'NÃO_COMPARECEU', data_finalizacao = UTC_TIMESTAMP() WHERE estado IN ('EMITIDA', 'AGUARDANDO')"
+        );
+      }
       const [emAtendRows] = await db.query(
         "SELECT COUNT(*) AS total FROM senhas WHERE estado = 'EM_ATENDIMENTO'"
       );

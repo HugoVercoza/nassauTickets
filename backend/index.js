@@ -2,7 +2,6 @@ const express = require("express");
 const cors = require("cors");
 const fs = require("fs");
 const path = require("path");
-const crypto = require("crypto");
 require("dotenv").config({ path: path.resolve(__dirname, ".env") });
 
 let bcrypt = null;
@@ -13,6 +12,13 @@ try { db = require("./config/database"); } catch { db = null; }
 
 let adminRoutes = null;
 try { adminRoutes = require("./routes/adminRoutes"); } catch { adminRoutes = null; }
+
+// Relatórios, auditoria e persistência no MySQL (Pessoa 5)
+const { gerarToken, identificarUsuario, resumoUsuario } = require("./utils/auth");
+const { sortearDuracaoPrevista } = require("./utils/duracaoAtendimento");
+const { criarPersistencia } = require("./services/persistenciaSenhas");
+const { criarRelatoriosRoutes } = require("./routes/relatoriosRoutes");
+const persistencia = db ? criarPersistencia(db) : null;
 
 let dentroDoExpedienteServidor = () => true;
 let expedienteEncerradoServidor = () => false;
@@ -25,6 +31,9 @@ try {
 const app = express();
 app.use(cors());
 app.use(express.json());
+// Identifica o usuário logado (token no cabeçalho Authorization) sem bloquear a rota.
+// Assim cada chamada/atendimento fica registrado com o atendente responsável.
+app.use(identificarUsuario);
 
 // Persistência em arquivo JSON para contingência e demonstração
 // DADOS_RUNTIME_PATH permite usar outro arquivo (ex.: nos testes automatizados)
@@ -40,8 +49,15 @@ try {
 const senhas = Array.isArray(gravados.senhas) ? gravados.senhas : [];
 const eventos = Array.isArray(gravados.eventos) ? gravados.eventos : [];
 
+// Senhas alteradas desde a última gravação: são enviadas ao MySQL no persistir()
+const senhasAlteradas = new Set();
+
 function persistir() {
   fs.writeFileSync(arquivoDados, JSON.stringify({ senhas, eventos, proximoEvento }, null, 2));
+  if (persistencia) {
+    for (const senha of senhasAlteradas) void persistencia.sincronizar(senha);
+  }
+  senhasAlteradas.clear();
 }
 
 const clientes = new Set();
@@ -97,10 +113,22 @@ const MENSAGENS_TRANSICAO = {
   ATENDIDA: "Só é possível finalizar uma senha que está em atendimento.",
 };
 
+// Cada mudança de estado vira um evento de auditoria: estado anterior e novo,
+// horário, guichê e usuário que executou a ação (RF20 / RNF06 / UC10).
 function registrarEstado(senha, estado, horario = new Date().toISOString(), extra = {}) {
-  senha.estado = estado;
+  const { ator, ...detalhes } = extra;
   if (!Array.isArray(senha.historicoEstados)) senha.historicoEstados = [];
-  senha.historicoEstados.push({ estado, horario, ...extra });
+  const estadoAnterior = senha.historicoEstados.length > 0 ? senha.estado : null;
+  senha.estado = estado;
+  senha.historicoEstados.push({
+    estado,
+    horario,
+    estadoAnterior,
+    guiche: senha.guiche || null,
+    usuario: resumoUsuario(ator),
+    ...detalhes,
+  });
+  senhasAlteradas.add(senha);
 }
 
 // Aplica uma transição validando a máquina de estados.
@@ -139,10 +167,17 @@ function transicionar(senha, destino, extra = {}) {
 
   if (destino === "CHAMADA_NOVAMENTE") {
     senha.tentativasChamada = Number(senha.tentativasChamada || 1) + 1;
+    // dataChamada = chamada mais recente (painel/áudio); a 1ª chamada NÃO é sobrescrita
     senha.dataChamada = agora;
+    senha.dataSegundaChamada = agora;
   }
   if (destino === "EM_ATENDIMENTO") {
     senha.dataInicioAtendimento = agora;
+    // Duração prevista sorteada conforme as variações do documento (SP 15±5, SG 5±3, SE 1 ou 5)
+    if (senha.duracaoPrevistaMin === undefined || senha.duracaoPrevistaMin === null) {
+      senha.duracaoPrevistaMin = sortearDuracaoPrevista(senha.tipo);
+    }
+    if (!senha.atendente && extra.ator) senha.atendente = resumoUsuario(extra.ator);
   }
   if (destino === "ATENDIDA") {
     senha.dataFinalizacao = agora;
@@ -152,7 +187,10 @@ function transicionar(senha, destino, extra = {}) {
     senha.motivoNaoComparecimento = extra.motivo || "DUAS_CHAMADAS_SEM_COMPARECIMENTO";
   }
 
-  registrarEstado(senha, destino, agora, extra.motivo ? { motivo: extra.motivo } : {});
+  registrarEstado(senha, destino, agora, {
+    ator: extra.ator,
+    ...(extra.motivo ? { motivo: extra.motivo } : {}),
+  });
   return null;
 }
 
@@ -228,7 +266,6 @@ app.post(["/login", "/api/login"], async (req, res) => {
           });
         }
 
-        const token = crypto.randomBytes(24).toString("hex");
         const dadosUsuario = {
           id_usu: usuario.id_usu,
           nome: usuario.nome,
@@ -237,6 +274,8 @@ app.post(["/login", "/api/login"], async (req, res) => {
           tipo: usuario.tipo,
           perfil: String(usuario.tipo || "ATENDENTE").toLowerCase(),
         };
+        // Token assinado: o backend consegue identificar o usuário e o perfil em cada requisição
+        const token = gerarToken({ ...dadosUsuario, origem: "mysql" });
 
         return res.json({
           ...dadosUsuario,
@@ -282,8 +321,8 @@ app.post(["/login", "/api/login"], async (req, res) => {
 
   const conta = contasContingencia[identificador];
   if (conta && senha === conta.senha) {
-    const token = crypto.randomBytes(24).toString("hex");
     const { senha: _ignorar, ...dadosUsuario } = conta;
+    const token = gerarToken({ ...dadosUsuario, origem: "contingencia" });
     return res.json({
       ...dadosUsuario,
       token,
@@ -405,9 +444,12 @@ app.post(["/api/guiche/proxima", "/api/atendimento/proxima"], (req, res) => {
   Object.assign(proxima, {
     guiche,
     dataChamada,
+    dataPrimeiraChamada: dataChamada,
     tentativasChamada: 1,
+    // Atendente responsável pelo atendimento (identificado pelo token)
+    atendente: resumoUsuario(req.usuario),
   });
-  registrarEstado(proxima, "CHAMADA", dataChamada, { guiche });
+  registrarEstado(proxima, "CHAMADA", dataChamada, { guiche, ator: req.usuario });
 
   transmitir("CHAMADA", { ...proxima });
   return res.json({ ...proxima, senha: proxima });
@@ -422,7 +464,7 @@ app.post("/api/guiche/:id/novamente", (req, res) => {
   const senha = senhas.find((s) => s.id === req.params.id);
   if (!senha) return res.status(404).json({ erro: "Senha não encontrada", mensagem: "Senha não encontrada." });
 
-  const erro = transicionar(senha, "CHAMADA_NOVAMENTE");
+  const erro = transicionar(senha, "CHAMADA_NOVAMENTE", { ator: req.usuario });
   if (erro) return responderErro(res, erro);
 
   transmitir("CHAMADA_NOVAMENTE", { ...senha });
@@ -457,7 +499,7 @@ app.patch("/api/senhas/:id", (req, res, next) => {
   // Repetição da mesma requisição (ex.: retry após falha de rede) não altera nada
   if (senha.estado === destino) return res.json({ ...senha, senha });
 
-  const erro = transicionar(senha, destino);
+  const erro = transicionar(senha, destino, { ator: req.usuario });
   if (erro) return responderErro(res, erro);
 
   if (destino === "CHAMADA_NOVAMENTE") {
@@ -480,18 +522,24 @@ app.patch("/api/guiche/:id/estado", (req, res) => {
   }
   if (senha.estado === estado) return res.json({ ...senha, senha });
 
-  const erro = transicionar(senha, estado);
+  const erro = transicionar(senha, estado, { ator: req.usuario });
   if (erro) return responderErro(res, erro);
 
   persistir();
   return res.json({ ...senha, senha });
 });
 
+// Relatórios diário/mensal, relatório detalhado e auditoria (somente GESTOR)
+app.use(
+  "/api/relatorios",
+  criarRelatoriosRoutes({ obterSenhasRuntime: () => senhas, persistencia })
+);
+
 if (adminRoutes) {
   app.use(
     "/api",
     (req, _res, next) => {
-      req.runtimeSenhas = { senhas, persistir };
+      req.runtimeSenhas = { senhas, persistir, transicionar };
       next();
     },
     adminRoutes
@@ -499,4 +547,20 @@ if (adminRoutes) {
 }
 
 const PORT = Number(process.env.PORT || 3000);
-app.listen(PORT, () => console.log(`Servidor rodando na porta ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`Servidor rodando na porta ${PORT}`);
+
+  // Garante as tabelas/colunas de auditoria e envia ao MySQL as senhas do JSON
+  // que ainda não estavam no banco (ex.: emitidas enquanto o banco estava fora).
+  if (persistencia) {
+    persistencia
+      .garantirEstrutura()
+      .then((ok) => {
+        if (!ok) return;
+        console.log("[mysql] Banco conectado: relatórios e auditoria gravados no MySQL.");
+        return persistencia.sincronizarTodas(senhas);
+      })
+      .catch(() => {});
+    persistencia.iniciarReprocessamentoAutomatico();
+  }
+});
